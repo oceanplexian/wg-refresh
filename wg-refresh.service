@@ -1,0 +1,63 @@
+[Unit]
+Description=WireGuard DNS Monitor - Restart WireGuard on IP changes
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/opt/wg-refresh/wg-refresh -noop=false
+ExecReload=/bin/kill -HUP $MAINPID
+
+# User and security
+User=root
+Group=root
+
+# Security hardening
+# NoNewPrivileges=yes - Disabled: wg-quick needs privilege escalation
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log /etc/wireguard
+PrivateTmp=yes
+# PrivateDevices=yes - Disabled: WireGuard needs /dev/net/tun
+ProtectHostname=yes
+ProtectClock=yes
+# ProtectKernelTunables=yes - Disabled: WireGuard modifies network tunables
+# ProtectKernelModules=yes - Disabled: WireGuard may need kernel module access
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+# MemoryDenyWriteExecute=yes - Disabled: wg-quick is a bash script
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+
+# Resource limits
+LimitNOFILE=1024
+LimitNPROC=128
+MemoryMax=100M
+TasksMax=64
+
+# Restart policy
+Restart=always
+RestartSec=10
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=wg-refresh
+
+# Environment
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WorkingDirectory=/opt/wg-refresh
+
+# Graceful shutdown
+TimeoutStopSec=30
+KillMode=mixed
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
