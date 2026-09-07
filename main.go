@@ -1,7 +1,27 @@
+// wg-refresh keeps WireGuard tunnels healthy on hosts whose peers live
+// behind dynamic IPs (DDNS endpoints).
+//
+// Design invariants — read before changing:
+//
+//  1. NEVER tear down a working tunnel. The kernel endpoint is only ever
+//     updated in place via `wg set ... endpoint`, which is atomic and, on
+//     failure, leaves the previous (possibly still working) state intact.
+//     `wg-quick down` is never called, by anything, ever. The previous
+//     down/up design stranded this host: if `up` failed after `down`, the
+//     tunnel — the only management path to the box — was gone.
+//
+//  2. Level-triggered, not edge-triggered. We act on observed tunnel
+//     health (handshake age), not on remembered DNS state. A missed or
+//     failed repair is retried on the next tick until the tunnel is
+//     actually healthy again.
+//
+//  3. Interface recovery goes through systemd (`systemctl restart
+//     wg-quick@<iface>`), so wg-quick runs in its own clean unit context
+//     rather than inside this daemon's sandbox. Only attempted when the
+//     interface is MISSING — there is nothing left to break at that point.
 package main
 
 import (
-	"bufio"
 	"context"
 	"flag"
 	"fmt"
@@ -10,551 +30,490 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"regexp"
-	"runtime"
+	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
 
+const version = "2.0.0"
+
 type Config struct {
-	hostname      string
-	checkInterval time.Duration
-	noop          bool
-	wgInterface   string
-	logLevel      string
-	timeout       time.Duration
-	configPath    string
-	autoDiscover  bool
+	iface        string
+	configPath   string
+	interval     time.Duration
+	staleAfter   time.Duration
+	dnsTimeout   time.Duration
+	noop         bool
+	once         bool
+	allowRecover bool
+	resolvers    []string
 }
 
-type DNSMonitor struct {
-	config              Config
-	lastIP              string
-	logger              *log.Logger
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	mu                  sync.RWMutex
-	consecutiveFailures int
-	lastFailureTime     time.Time
-	circuitOpen         bool
-	lastSuccessTime     time.Time
+type Peer struct {
+	pubKey string
+	host   string
+	port   string
+}
+
+type peerState struct {
+	stale         bool
+	staleSince    time.Time
+	staleLogTicks int
+	lastEndpoint  string
+}
+
+type Monitor struct {
+	cfg           Config
+	logger        *log.Logger
+	peers         []Peer
+	confMtime     time.Time
+	states        map[string]*peerState
+	lastRecover   time.Time
+	lastHeartbeat time.Time
 }
 
 func main() {
-	var config Config
-	var intervalMinutes int
+	var cfg Config
+	var resolvers string
 
-	// Command line flags
-	flag.StringVar(&config.hostname, "hostname", "", "Hostname to monitor for IP changes (optional if auto-discover is used)")
-	flag.IntVar(&intervalMinutes, "interval", 5, "Check interval in minutes")
-	flag.BoolVar(&config.noop, "noop", true, "Noop mode - only log what would be done (default: true)")
-	flag.StringVar(&config.wgInterface, "interface", "wg0", "WireGuard interface name")
-	flag.StringVar(&config.logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
-	flag.DurationVar(&config.timeout, "timeout", 10*time.Second, "DNS lookup timeout")
-	flag.StringVar(&config.configPath, "config", "", "Path to WireGuard config file (auto-detects from interface name if not provided)")
-	flag.BoolVar(&config.autoDiscover, "auto-discover", true, "Auto-discover hostname from WireGuard config file (default: true)")
-
-	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [options]\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "\nA robust WireGuard DNS monitor that restarts WireGuard when the monitored hostname's IP changes.\n\n")
-		fmt.Fprintf(os.Stderr, "Options:\n")
-		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nExamples:\n")
-		fmt.Fprintf(os.Stderr, "  %s -noop=false                                    # Auto-discover hostname from /etc/wireguard/wg0.conf\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "  %s -hostname vpn.example.com -noop=false         # Specify hostname manually\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "  %s -interface wg1 -interval 2 -noop=false        # Use wg1 interface, check every 2 minutes\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "  %s -config /path/to/wg.conf -noop=false          # Use custom config file path\n", os.Args[0])
-	}
-
+	flag.StringVar(&cfg.iface, "interface", "wg0", "WireGuard interface name")
+	flag.StringVar(&cfg.configPath, "config", "", "WireGuard config file (default /etc/wireguard/<interface>.conf)")
+	flag.DurationVar(&cfg.interval, "interval", 30*time.Second, "check interval")
+	flag.DurationVar(&cfg.staleAfter, "stale", 150*time.Second, "handshake age after which a peer is considered stale")
+	flag.DurationVar(&cfg.dnsTimeout, "dns-timeout", 3*time.Second, "timeout per DNS resolution attempt")
+	flag.BoolVar(&cfg.noop, "noop", true, "log actions without executing them (default true; pass -noop=false in production)")
+	flag.BoolVar(&cfg.once, "once", false, "run a single check and exit (0 = healthy or repaired, 1 = problem)")
+	flag.BoolVar(&cfg.allowRecover, "allow-recover", true, "restart wg-quick@<interface> when the interface is missing")
+	flag.StringVar(&resolvers, "resolvers", "8.8.8.8:53,1.1.1.1:53,9.9.9.9:53", "fallback DNS servers, tried after the system resolver")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
-	// Auto-discover hostname from WireGuard config if needed
-	if config.autoDiscover && config.hostname == "" {
-		if config.configPath == "" {
-			config.configPath = fmt.Sprintf("/etc/wireguard/%s.conf", config.wgInterface)
-		}
-
-		discoveredHostname, err := discoverHostnameFromConfig(config.configPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error auto-discovering hostname from %s: %v\n", config.configPath, err)
-			fmt.Fprintf(os.Stderr, "Please specify hostname manually with -hostname flag\n\n")
-			flag.Usage()
-			os.Exit(1)
-		}
-		config.hostname = discoveredHostname
+	if *showVersion {
+		fmt.Printf("wg-refresh %s\n", version)
+		return
 	}
-
-	// Validate required parameters
-	if config.hostname == "" {
-		fmt.Fprintf(os.Stderr, "Error: hostname is required (use -hostname flag or enable -auto-discover)\n\n")
-		flag.Usage()
+	if cfg.configPath == "" {
+		cfg.configPath = fmt.Sprintf("/etc/wireguard/%s.conf", cfg.iface)
+	}
+	for _, r := range strings.Split(resolvers, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			cfg.resolvers = append(cfg.resolvers, r)
+		}
+	}
+	if cfg.interval < 5*time.Second {
+		fmt.Fprintln(os.Stderr, "Error: interval must be at least 5s")
+		os.Exit(1)
+	}
+	if cfg.staleAfter < cfg.interval {
+		fmt.Fprintln(os.Stderr, "Error: stale threshold must be >= interval")
 		os.Exit(1)
 	}
 
-	config.checkInterval = time.Duration(intervalMinutes) * time.Minute
+	logger := log.New(os.Stdout, "", log.LstdFlags)
+	m := &Monitor{cfg: cfg, logger: logger, states: map[string]*peerState{}}
 
-	// Validate interval
-	if config.checkInterval < time.Minute {
-		fmt.Fprintf(os.Stderr, "Error: interval must be at least 1 minute\n")
-		os.Exit(1)
-	}
-
-	// Create logger
-	logger := log.New(os.Stdout, "", log.LstdFlags|log.Lshortfile)
-
-	// Create context for graceful shutdown
-	ctx, cancel := context.WithCancel(context.Background())
-
-	monitor := &DNSMonitor{
-		config:          config,
-		logger:          logger,
-		ctx:             ctx,
-		cancel:          cancel,
-		lastSuccessTime: time.Now(),
-	}
-
-	// Log startup configuration
 	mode := "NOOP"
-	if !config.noop {
+	if !cfg.noop {
 		mode = "PRODUCTION"
 	}
+	logger.Printf("wg-refresh %s starting in %s mode: interface=%s config=%s interval=%s stale=%s",
+		version, mode, cfg.iface, cfg.configPath, cfg.interval, cfg.staleAfter)
 
-	logger.Printf("Starting WireGuard DNS Monitor in %s mode", mode)
-	logger.Printf("Monitoring hostname: %s", config.hostname)
-	if config.autoDiscover {
-		logger.Printf("Hostname auto-discovered from: %s", config.configPath)
+	if err := m.loadPeers(); err != nil {
+		// Not fatal: the config may appear later, and interface recovery
+		// is still useful without any hostname peers.
+		logger.Printf("WARNING: %v", err)
 	}
-	logger.Printf("Check interval: %s", config.checkInterval)
-	logger.Printf("WireGuard interface: %s", config.wgInterface)
-	logger.Printf("DNS timeout: %s", config.timeout)
 
-	// Setup signal handling for graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	// Start monitoring in a goroutine
-	go monitor.start()
-
-	// Start memory monitoring goroutine
-	go monitor.monitorResources()
-
-	// Wait for shutdown signal
-	sig := <-sigChan
-	logger.Printf("Received signal %v, shutting down gracefully...", sig)
-	cancel()
-
-	// Give some time for cleanup
-	time.Sleep(2 * time.Second)
-	logger.Println("Shutdown complete")
-}
-
-func (dm *DNSMonitor) start() {
-	dm.logger.Println("DNS monitoring started")
-
-	// Perform initial DNS lookup
-	if err := dm.performCheck(); err != nil {
-		dm.logger.Printf("Initial DNS check failed: %v", err)
-		if !dm.config.noop {
-			dm.logger.Println("Continuing despite initial failure...")
+	if cfg.once {
+		if m.tick() {
+			os.Exit(0)
 		}
+		os.Exit(1)
 	}
 
-	ticker := time.NewTicker(dm.config.checkInterval)
-	defer ticker.Stop()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
+	sdNotify("READY=1")
+	m.tick()
+	ticker := time.NewTicker(cfg.interval)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-dm.ctx.Done():
-			dm.logger.Println("DNS monitoring stopped")
+		case <-ctx.Done():
+			sdNotify("STOPPING=1")
+			logger.Printf("shutting down")
 			return
 		case <-ticker.C:
-			if dm.shouldSkipCheck() {
-				continue
-			}
-
-			if err := dm.performCheck(); err != nil {
-				dm.handleFailure(err)
-			} else {
-				dm.handleSuccess()
-			}
+			sdNotify("WATCHDOG=1")
+			m.tick()
 		}
 	}
 }
 
-func (dm *DNSMonitor) performCheck() error {
-	dm.logger.Printf("Performing DNS lookup for %s", dm.config.hostname)
+// tick runs one health check + repair pass. Returns true when everything
+// monitored is healthy (used by -once).
+func (m *Monitor) tick() bool {
+	m.reloadPeersIfChanged()
 
-	// Create context with timeout for DNS lookup
-	ctx, cancel := context.WithTimeout(dm.ctx, dm.config.timeout)
-	defer cancel()
-
-	// Perform DNS lookup using external DNS servers
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{
-				Timeout: time.Second * 2,
-			}
-			// Try 8.8.8.8 first, fallback to 1.1.1.1
-			dm.logger.Printf("Using external DNS server for lookup...")
-			conn, err := d.DialContext(ctx, network, "8.8.8.8:53")
-			if err != nil {
-				dm.logger.Printf("8.8.8.8 failed, trying 1.1.1.1: %v", err)
-				conn, err = d.DialContext(ctx, network, "1.1.1.1:53")
-				if err != nil {
-					dm.logger.Printf("Both DNS servers failed: %v", err)
-				} else {
-					dm.logger.Printf("Successfully connected to 1.1.1.1:53")
-				}
-			} else {
-				dm.logger.Printf("Successfully connected to 8.8.8.8:53")
-			}
-			return conn, err
-		},
-	}
-	ips, err := resolver.LookupIPAddr(ctx, dm.config.hostname)
+	handshakes, err := m.latestHandshakes()
 	if err != nil {
-		return fmt.Errorf("DNS lookup failed: %w", err)
-	}
-
-	if len(ips) == 0 {
-		return fmt.Errorf("no IP addresses found for %s", dm.config.hostname)
-	}
-
-	// Get the first IPv4 address
-	var currentIP string
-	for _, ip := range ips {
-		if ip.IP.To4() != nil {
-			currentIP = ip.IP.String()
-			break
+		if isMissingInterface(err) {
+			m.recoverInterface()
+		} else {
+			m.logger.Printf("ERROR: reading handshakes on %s: %v", m.cfg.iface, err)
 		}
+		return false
 	}
 
-	if currentIP == "" {
-		return fmt.Errorf("no IPv4 address found for %s", dm.config.hostname)
-	}
-
-	dm.logger.Printf("Current IP for %s: %s", dm.config.hostname, currentIP)
-
-	dm.mu.Lock()
-	defer dm.mu.Unlock()
-
-	// Check if IP has changed
-	if dm.lastIP == "" {
-		// On startup, check if WireGuard's actual endpoint differs from DNS.
-		// This handles the case where a previous restart failed and the service
-		// was restarted — without this, the stale endpoint persists forever.
-		wgIP := dm.getCurrentWGEndpointIP()
-		if wgIP != "" && wgIP != currentIP {
-			dm.logger.Printf("Startup reconciliation: WireGuard endpoint (%s) differs from DNS (%s), restarting", wgIP, currentIP)
-			if err := dm.restartWireGuard(); err != nil {
-				return fmt.Errorf("startup reconciliation failed: %w", err)
-			}
-		}
-		dm.logger.Printf("Initial IP recorded: %s", currentIP)
-		dm.lastIP = currentIP
-		return nil
-	}
-
-	if dm.lastIP != currentIP {
-		dm.logger.Printf("IP change detected! %s -> %s", dm.lastIP, currentIP)
-
-		if err := dm.restartWireGuard(); err != nil {
-			return fmt.Errorf("failed to restart WireGuard: %w", err)
-		}
-
-		dm.lastIP = currentIP
-		dm.logger.Printf("IP updated to: %s", currentIP)
-	} else {
-		dm.logger.Printf("No IP change detected (still %s)", currentIP)
-	}
-
-	return nil
-}
-
-func (dm *DNSMonitor) restartWireGuard() error {
-	if dm.config.noop {
-		dm.logger.Printf("[NOOP] Would restart WireGuard interface: %s", dm.config.wgInterface)
-		dm.logger.Printf("[NOOP] Commands that would be executed:")
-		dm.logger.Printf("[NOOP]   sudo wg-quick down %s", dm.config.wgInterface)
-		dm.logger.Printf("[NOOP]   sudo wg-quick up %s", dm.config.wgInterface)
-		return nil
-	}
-
-	// Retry WireGuard restart up to 3 times with exponential backoff
-	maxRetries := 3
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		if attempt > 1 {
-			backoffDuration := time.Duration(attempt*attempt) * time.Second // 1s, 4s, 9s
-			dm.logger.Printf("Retrying WireGuard restart in %v (attempt %d/%d)", backoffDuration, attempt, maxRetries)
-			time.Sleep(backoffDuration)
-		}
-
-		dm.logger.Printf("Restarting WireGuard interface: %s (attempt %d/%d)", dm.config.wgInterface, attempt, maxRetries)
-
-		if err := dm.attemptWireGuardRestart(); err != nil {
-			if attempt == maxRetries {
-				return fmt.Errorf("failed to restart WireGuard after %d attempts: %w", maxRetries, err)
-			}
-			dm.logger.Printf("WireGuard restart attempt %d failed: %v", attempt, err)
-			continue
-		}
-
-		dm.logger.Printf("WireGuard interface restarted successfully on attempt %d", attempt)
-		return nil
-	}
-
-	return fmt.Errorf("unexpected error in retry loop")
-}
-
-func (dm *DNSMonitor) attemptWireGuardRestart() error {
-	// Stop WireGuard interface
-	dm.logger.Printf("Stopping WireGuard interface...")
-	downCmd := exec.CommandContext(dm.ctx, "sudo", "wg-quick", "down", dm.config.wgInterface)
-	downOutput, err := downCmd.CombinedOutput()
-	if err != nil {
-		// Don't fail if interface is already down
-		if !strings.Contains(string(downOutput), "is not a WireGuard interface") &&
-			!strings.Contains(string(downOutput), "Unable to access interface") {
-			return fmt.Errorf("failed to stop WireGuard: %w, output: %s", err, string(downOutput))
-		}
-		dm.logger.Printf("Interface was already down or not found: %s", string(downOutput))
-	} else {
-		dm.logger.Printf("WireGuard interface stopped successfully")
-	}
-
-	// Small delay between down and up
-	time.Sleep(2 * time.Second)
-
-	// Start WireGuard interface
-	dm.logger.Printf("Starting WireGuard interface...")
-	upCmd := exec.CommandContext(dm.ctx, "sudo", "wg-quick", "up", dm.config.wgInterface)
-	upOutput, err := upCmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to start WireGuard: %w, output: %s", err, string(upOutput))
-	}
-
-	dm.logger.Printf("WireGuard output: %s", strings.TrimSpace(string(upOutput)))
-	return nil
-}
-
-// getCurrentWGEndpointIP reads the actual endpoint IP from the running WireGuard interface
-func (dm *DNSMonitor) getCurrentWGEndpointIP() string {
-	cmd := exec.CommandContext(dm.ctx, "sudo", "wg", "show", dm.config.wgInterface, "endpoints")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		dm.logger.Printf("Failed to read WireGuard endpoints: %v", err)
-		return ""
-	}
-	// Output format: "<pubkey>\t<ip>:<port>\n"
-	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
-		parts := strings.Fields(line)
-		if len(parts) >= 2 {
-			endpoint := parts[1]
-			if idx := strings.LastIndex(endpoint, ":"); idx > 0 {
-				return endpoint[:idx]
-			}
-		}
-	}
-	return ""
-}
-
-// discoverHostnameFromConfig parses a WireGuard config file and extracts the endpoint hostname
-func discoverHostnameFromConfig(configPath string) (string, error) {
-	file, err := os.Open(configPath)
-	if err != nil {
-		return "", fmt.Errorf("failed to open config file: %w", err)
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	endpointRegex := regexp.MustCompile(`^\s*Endpoint\s*=\s*([^:]+):.*$`)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-
-		// Skip comments and empty lines
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		// Look for Endpoint line
-		matches := endpointRegex.FindStringSubmatch(line)
-		if len(matches) >= 2 {
-			hostname := strings.TrimSpace(matches[1])
-
-			// Validate that it's not an IP address
-			if net.ParseIP(hostname) != nil {
-				return "", fmt.Errorf("endpoint is an IP address (%s), not a hostname", hostname)
-			}
-
-			return hostname, nil
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("error reading config file: %w", err)
-	}
-
-	return "", fmt.Errorf("no Endpoint found in config file")
-}
-
-// shouldSkipCheck implements circuit breaker and exponential backoff
-func (dm *DNSMonitor) shouldSkipCheck() bool {
-	dm.mu.RLock()
-	defer dm.mu.RUnlock()
-
+	healthy := true
 	now := time.Now()
-
-	// Circuit breaker: if we have too many consecutive failures, open the circuit
-	if dm.consecutiveFailures >= 10 {
-		if !dm.circuitOpen {
-			dm.logger.Printf("Circuit breaker opened after %d consecutive failures", dm.consecutiveFailures)
-			dm.circuitOpen = true
+	for _, p := range m.peers {
+		st := m.states[p.pubKey]
+		if st == nil {
+			st = &peerState{}
+			m.states[p.pubKey] = st
 		}
 
-		// Keep circuit open for exponentially increasing time
-		backoffDuration := time.Duration(dm.consecutiveFailures-10+1) * 5 * time.Minute
-		if backoffDuration > 60*time.Minute {
-			backoffDuration = 60 * time.Minute // Cap at 1 hour
+		hs, known := handshakes[p.pubKey]
+		age := time.Duration(1<<62 - 1)
+		if known && hs > 0 {
+			age = now.Sub(time.Unix(hs, 0))
 		}
 
-		if now.Sub(dm.lastFailureTime) < backoffDuration {
-			if dm.consecutiveFailures%20 == 0 { // Log every 20th skip to avoid spam
-				dm.logger.Printf("Circuit breaker: skipping check, %d failures, next attempt in %v",
-					dm.consecutiveFailures, backoffDuration-now.Sub(dm.lastFailureTime))
+		if age <= m.cfg.staleAfter {
+			if st.stale {
+				m.logger.Printf("peer %s recovered: handshake %s ago (stale for %s)",
+					short(p.pubKey), age.Round(time.Second), now.Sub(st.staleSince).Round(time.Second))
 			}
-			return true
+			st.stale = false
+			st.staleLogTicks = 0
+			continue
+		}
+
+		healthy = false
+		if !st.stale {
+			st.stale = true
+			st.staleSince = now
+			m.logger.Printf("peer %s stale: no handshake for %s (threshold %s), re-resolving %s",
+				short(p.pubKey), fmtAge(age), m.cfg.staleAfter, p.host)
+		}
+		st.staleLogTicks++
+
+		if !m.repairPeer(p, st) {
+			continue
 		}
 	}
 
-	// Exponential backoff for recent failures (less than circuit breaker threshold)
-	if dm.consecutiveFailures > 0 && dm.consecutiveFailures < 10 {
-		backoffDuration := time.Duration(1<<uint(dm.consecutiveFailures)) * time.Second
-		if backoffDuration > 5*time.Minute {
-			backoffDuration = 5 * time.Minute // Cap at 5 minutes for normal backoff
+	m.heartbeat(handshakes, now)
+	return healthy
+}
+
+// repairPeer re-resolves the peer's configured endpoint hostname and, if the
+// kernel's current endpoint differs, applies the new one with `wg set`.
+// Returns true if a repair action was applied.
+func (m *Monitor) repairPeer(p Peer, st *peerState) bool {
+	ip, src, err := m.resolve(p.host)
+	if err != nil {
+		// Log the first failure, then every 10th tick (~5 min at 30s), to
+		// stay visible without flooding the journal during a long outage.
+		if st.staleLogTicks == 1 || st.staleLogTicks%10 == 0 {
+			m.logger.Printf("peer %s: cannot resolve %s (attempt %d): %v — keeping current endpoint",
+				short(p.pubKey), p.host, st.staleLogTicks, err)
 		}
+		return false
+	}
 
-		if now.Sub(dm.lastFailureTime) < backoffDuration {
-			return true
+	want := net.JoinHostPort(ip, p.port)
+	current, _ := m.currentEndpoint(p.pubKey)
+	if current == want {
+		if st.staleLogTicks == 1 || st.staleLogTicks%10 == 0 {
+			m.logger.Printf("peer %s: still stale (%s); DNS (%s via %s) already matches endpoint %s — waiting for peer or DNS update",
+				short(p.pubKey), fmtAge(time.Since(st.staleSince)), ip, src, current)
+		}
+		return false
+	}
+
+	if m.cfg.noop {
+		m.logger.Printf("[NOOP] would run: wg set %s peer %s endpoint %s (currently %s, resolved via %s)",
+			m.cfg.iface, short(p.pubKey), want, current, src)
+		return false
+	}
+
+	out, err := runCmd(5*time.Second, "wg", "set", m.cfg.iface, "peer", p.pubKey, "endpoint", want)
+	if err != nil {
+		m.logger.Printf("ERROR: wg set endpoint %s for peer %s failed: %v (%s) — previous endpoint untouched",
+			want, short(p.pubKey), err, out)
+		return false
+	}
+	m.logger.Printf("peer %s: endpoint updated %s -> %s (resolved via %s)", short(p.pubKey), current, want, src)
+	st.lastEndpoint = want
+	return true
+}
+
+// recoverInterface handles the interface-is-gone case (e.g. a failed boot
+// ordering or an operator wg-quick down). Restarting the wg-quick unit is
+// safe here precisely because there is no tunnel left to lose, and it runs
+// wg-quick outside our sandbox in its own proven unit environment.
+func (m *Monitor) recoverInterface() {
+	if !m.cfg.allowRecover {
+		m.logger.Printf("CRITICAL: interface %s missing (recovery disabled)", m.cfg.iface)
+		return
+	}
+	if since := time.Since(m.lastRecover); m.lastRecover != (time.Time{}) && since < 5*time.Minute {
+		m.logger.Printf("CRITICAL: interface %s missing; next wg-quick restart attempt in %s",
+			m.cfg.iface, (5*time.Minute - since).Round(time.Second))
+		return
+	}
+	unit := "wg-quick@" + m.cfg.iface
+	if m.cfg.noop {
+		m.logger.Printf("[NOOP] interface %s missing — would run: systemctl restart %s", m.cfg.iface, unit)
+		return
+	}
+	m.lastRecover = time.Now()
+	m.logger.Printf("CRITICAL: interface %s missing — restarting %s", m.cfg.iface, unit)
+	sdNotify("WATCHDOG=1")
+	out, err := runCmd(60*time.Second, "systemctl", "restart", unit)
+	sdNotify("WATCHDOG=1")
+	if err != nil {
+		m.logger.Printf("ERROR: systemctl restart %s failed: %v (%s) — will retry", unit, err, out)
+		return
+	}
+	m.logger.Printf("interface %s recovered via %s", m.cfg.iface, unit)
+}
+
+func (m *Monitor) heartbeat(handshakes map[string]int64, now time.Time) {
+	if now.Sub(m.lastHeartbeat) < time.Hour {
+		return
+	}
+	m.lastHeartbeat = now
+	parts := []string{}
+	for _, p := range m.peers {
+		if hs, ok := handshakes[p.pubKey]; ok && hs > 0 {
+			parts = append(parts, fmt.Sprintf("%s handshake %s ago", short(p.pubKey), now.Sub(time.Unix(hs, 0)).Round(time.Second)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s never handshaken", short(p.pubKey)))
 		}
 	}
-
-	return false
+	if len(parts) == 0 {
+		parts = append(parts, "no hostname peers monitored")
+	}
+	m.logger.Printf("heartbeat: %s on %s: %s", version, m.cfg.iface, strings.Join(parts, "; "))
 }
 
-// handleFailure implements failure tracking and logging
-func (dm *DNSMonitor) handleFailure(err error) {
-	dm.mu.Lock()
-	defer dm.mu.Unlock()
+// --- WireGuard state ---
 
-	dm.consecutiveFailures++
-	dm.lastFailureTime = time.Now()
+func (m *Monitor) latestHandshakes() (map[string]int64, error) {
+	out, err := runCmd(5*time.Second, "wg", "show", m.cfg.iface, "latest-handshakes")
+	if err != nil {
+		return nil, fmt.Errorf("wg show %s latest-handshakes: %w (%s)", m.cfg.iface, err, out)
+	}
+	res := map[string]int64{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 {
+			if ts, err := strconv.ParseInt(f[1], 10, 64); err == nil {
+				res[f[0]] = ts
+			}
+		}
+	}
+	return res, nil
+}
 
-	// Log with different severity based on failure count
-	if dm.consecutiveFailures == 1 {
-		dm.logger.Printf("DNS check failed: %v", err)
-	} else if dm.consecutiveFailures <= 5 {
-		dm.logger.Printf("DNS check failed (%d consecutive): %v", dm.consecutiveFailures, err)
-	} else if dm.consecutiveFailures == 10 {
-		dm.logger.Printf("CRITICAL: DNS check failed %d times consecutively, opening circuit breaker: %v", dm.consecutiveFailures, err)
-	} else if dm.consecutiveFailures%10 == 0 { // Log every 10th failure to avoid spam
-		dm.logger.Printf("CRITICAL: DNS check failed %d times consecutively: %v", dm.consecutiveFailures, err)
+func (m *Monitor) currentEndpoint(pubKey string) (string, error) {
+	out, err := runCmd(5*time.Second, "wg", "show", m.cfg.iface, "endpoints")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == pubKey {
+			return f[1], nil
+		}
+	}
+	return "(none)", nil
+}
+
+func isMissingInterface(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "No such device") || strings.Contains(s, "Unable to access interface")
+}
+
+// --- DNS ---
+
+// resolve tries the system resolver first (respects /etc/hosts and local
+// caching), then each fallback server directly — the local resolver chain
+// may itself be a casualty of whatever broke the tunnel. IPv4 preferred.
+func (m *Monitor) resolve(host string) (ip, src string, err error) {
+	type attempt struct {
+		name string
+		r    *net.Resolver
+	}
+	attempts := []attempt{{"system", net.DefaultResolver}}
+	for _, server := range m.cfg.resolvers {
+		server := server
+		attempts = append(attempts, attempt{server, &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, server)
+			},
+		}})
 	}
 
-	// Health check: warn if no success for a long time
-	if time.Since(dm.lastSuccessTime) > 2*time.Hour {
-		dm.logger.Printf("WARNING: No successful DNS checks for %v", time.Since(dm.lastSuccessTime))
+	var errs []string
+	for _, a := range attempts {
+		ctx, cancel := context.WithTimeout(context.Background(), m.cfg.dnsTimeout)
+		addrs, lerr := a.r.LookupIPAddr(ctx, host)
+		cancel()
+		if lerr != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", a.name, lerr))
+			continue
+		}
+		var v6 string
+		for _, ad := range addrs {
+			if ad.IP.To4() != nil {
+				return ad.IP.String(), a.name, nil
+			}
+			if v6 == "" && ad.IP.To16() != nil {
+				v6 = ad.IP.String()
+			}
+		}
+		if v6 != "" {
+			return v6, a.name, nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: no addresses", a.name))
+	}
+	return "", "", fmt.Errorf("all resolvers failed: %s", strings.Join(errs, "; "))
+}
+
+// --- config parsing ---
+
+func (m *Monitor) loadPeers() error {
+	st, err := os.Stat(m.cfg.configPath)
+	if err != nil {
+		return fmt.Errorf("cannot stat %s: %w", m.cfg.configPath, err)
+	}
+	peers, err := parsePeers(m.cfg.configPath)
+	if err != nil {
+		return err
+	}
+	m.peers = peers
+	m.confMtime = st.ModTime()
+	if len(peers) == 0 {
+		m.logger.Printf("WARNING: no peers with hostname endpoints in %s; only interface recovery is active", m.cfg.configPath)
+	}
+	for _, p := range peers {
+		m.logger.Printf("monitoring peer %s endpoint %s:%s", short(p.pubKey), p.host, p.port)
+	}
+	return nil
+}
+
+func (m *Monitor) reloadPeersIfChanged() {
+	st, err := os.Stat(m.cfg.configPath)
+	if err != nil || st.ModTime().Equal(m.confMtime) {
+		return
+	}
+	if err := m.loadPeers(); err != nil {
+		// Keep the previous peer set: a half-written config must not stop
+		// monitoring of the currently known peers.
+		m.logger.Printf("WARNING: config changed but reload failed, keeping previous peers: %v", err)
+		m.confMtime = st.ModTime()
+	} else {
+		m.logger.Printf("config %s reloaded", m.cfg.configPath)
 	}
 }
 
-// handleSuccess resets failure counters and logs recovery
-func (dm *DNSMonitor) handleSuccess() {
-	dm.mu.Lock()
-	defer dm.mu.Unlock()
-
-	wasInFailureState := dm.consecutiveFailures > 0
-
-	if wasInFailureState {
-		dm.logger.Printf("DNS check recovered after %d consecutive failures", dm.consecutiveFailures)
+// parsePeers extracts (PublicKey, Endpoint) pairs from a wg-quick config.
+// Peers whose Endpoint is an IP literal have nothing to re-resolve and are
+// skipped. Values may contain '=' (base64 keys), so split on the first '='.
+func parsePeers(path string) ([]Peer, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read %s: %w", path, err)
 	}
-
-	if dm.circuitOpen {
-		dm.logger.Printf("Circuit breaker closed - service recovered")
-		dm.circuitOpen = false
-	}
-
-	dm.consecutiveFailures = 0
-	dm.lastSuccessTime = time.Now()
-
-	// Log periodic health status (every hour when healthy)
-	if !wasInFailureState && time.Since(dm.lastSuccessTime) < time.Minute {
-		// Only log hourly when we're healthy and this is a fresh success
-		go dm.logPeriodicHealth()
-	}
-}
-
-// logPeriodicHealth logs health status periodically
-func (dm *DNSMonitor) logPeriodicHealth() {
-	ticker := time.NewTicker(1 * time.Hour)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-dm.ctx.Done():
+	var peers []Peer
+	var inPeer bool
+	var pubKey, endpoint string
+	flush := func() {
+		if pubKey == "" || endpoint == "" {
+			pubKey, endpoint = "", ""
 			return
-		case <-ticker.C:
-			dm.mu.RLock()
-			if dm.consecutiveFailures == 0 {
-				dm.logger.Printf("Health check: Service healthy, last success %v ago", time.Since(dm.lastSuccessTime))
-			}
-			dm.mu.RUnlock()
+		}
+		host, port, err := net.SplitHostPort(endpoint)
+		if err == nil && net.ParseIP(host) == nil {
+			peers = append(peers, Peer{pubKey: pubKey, host: host, port: port})
+		}
+		pubKey, endpoint = "", ""
+	}
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			flush()
+			inPeer = strings.EqualFold(line, "[Peer]")
+			continue
+		}
+		if !inPeer {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		switch {
+		case strings.EqualFold(key, "PublicKey"):
+			pubKey = val
+		case strings.EqualFold(key, "Endpoint"):
+			endpoint = val
 		}
 	}
+	flush()
+	return peers, nil
 }
 
-// monitorResources monitors memory usage and triggers GC if needed
-func (dm *DNSMonitor) monitorResources() {
-	ticker := time.NewTicker(15 * time.Minute) // Check every 15 minutes
-	defer ticker.Stop()
+// --- helpers ---
 
-	for {
-		select {
-		case <-dm.ctx.Done():
-			return
-		case <-ticker.C:
-			var m runtime.MemStats
-			runtime.ReadMemStats(&m)
+func runCmd(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
 
-			// Convert bytes to MB for readability
-			allocMB := m.Alloc / 1024 / 1024
-			sysMB := m.Sys / 1024 / 1024
-
-			// Log memory usage every hour or if high
-			if allocMB > 50 || time.Now().Minute() < 15 { // Log if >50MB or during first 15min of hour
-				dm.logger.Printf("Memory usage: Alloc=%dMB, Sys=%dMB, NumGC=%d", allocMB, sysMB, m.NumGC)
-			}
-
-			// Force GC if memory usage is high (>100MB allocated)
-			if allocMB > 100 {
-				dm.logger.Printf("High memory usage detected (%dMB), forcing garbage collection", allocMB)
-				runtime.GC()
-
-				// Check again after GC
-				runtime.ReadMemStats(&m)
-				newAllocMB := m.Alloc / 1024 / 1024
-				dm.logger.Printf("After GC: Memory usage: Alloc=%dMB (freed %dMB)", newAllocMB, allocMB-newAllocMB)
-			}
-
-			// Reset failure counters if they're getting too high (prevent overflow)
-			dm.mu.Lock()
-			if dm.consecutiveFailures > 1000 {
-				dm.logger.Printf("Resetting failure counter from %d to prevent overflow", dm.consecutiveFailures)
-				dm.consecutiveFailures = 100 // Keep some history but prevent unbounded growth
-			}
-			dm.mu.Unlock()
-		}
+func short(pubKey string) string {
+	if len(pubKey) > 8 {
+		return pubKey[:8] + "…"
 	}
+	return pubKey
+}
+
+func fmtAge(age time.Duration) string {
+	if age > 100*365*24*time.Hour {
+		return "ever (no handshake recorded)"
+	}
+	return age.Round(time.Second).String()
+}
+
+// sdNotify sends a state message to the systemd notify socket (Type=notify
+// readiness and WatchdogSec keepalives). No-op outside systemd.
+func sdNotify(state string) {
+	sock := os.Getenv("NOTIFY_SOCKET")
+	if sock == "" {
+		return
+	}
+	if sock[0] == '@' {
+		sock = "\x00" + sock[1:]
+	}
+	conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: sock, Net: "unixgram"})
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	conn.Write([]byte(state))
 }

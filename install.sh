@@ -1,85 +1,61 @@
 #!/bin/bash
 set -euo pipefail
 
-# WireGuard DNS Monitor Installation Script
-# This script installs wg-refresh as a systemd service
+# wg-refresh installer: daemon + independent cron watchdog.
+#
+# Safe to run on a live tunnel: nothing here touches the WireGuard interface.
+# The daemon is swapped under systemd; the tunnel is owned by wg-quick@ and
+# is never restarted by this script.
 
 INSTALL_DIR="/opt/wg-refresh"
 SERVICE_NAME="wg-refresh"
 BINARY_NAME="wg-refresh-linux-amd64"
 
-echo "=== WireGuard DNS Monitor Installation ==="
-
-# Check if running as root
 if [[ $EUID -ne 0 ]]; then
-   echo "Error: This script must be run as root (use sudo)"
-   exit 1
+    echo "Error: run as root" >&2
+    exit 1
 fi
-
-# Check if WireGuard is installed
-if ! command -v wg-quick &> /dev/null; then
-    echo "Error: WireGuard (wg-quick) is not installed"
-    echo "Please install WireGuard first: apt install wireguard"
+if ! command -v wg &>/dev/null; then
+    echo "Error: wireguard-tools (wg) not installed" >&2
+    exit 1
+fi
+if [[ ! -f "$BINARY_NAME" ]]; then
+    echo "Error: $BINARY_NAME not found in current directory (build with: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o $BINARY_NAME)" >&2
     exit 1
 fi
 
-# Create installation directory
-echo "Creating installation directory: $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR"
 
-# Copy binary
-if [[ ! -f "$BINARY_NAME" ]]; then
-    echo "Error: Binary $BINARY_NAME not found in current directory"
-    echo "Please ensure you have the compiled Linux binary"
-    exit 1
+# Keep the previous binary and unit for instant rollback.
+if [[ -f "$INSTALL_DIR/wg-refresh" ]]; then
+    cp -f "$INSTALL_DIR/wg-refresh" "$INSTALL_DIR/wg-refresh.prev"
+fi
+if [[ -f "/etc/systemd/system/$SERVICE_NAME.service" ]]; then
+    cp -f "/etc/systemd/system/$SERVICE_NAME.service" "$INSTALL_DIR/wg-refresh.service.prev"
 fi
 
-echo "Installing binary to $INSTALL_DIR/wg-refresh"
-cp "$BINARY_NAME" "$INSTALL_DIR/wg-refresh"
-chmod +x "$INSTALL_DIR/wg-refresh"
+install -m 0755 "$BINARY_NAME" "$INSTALL_DIR/wg-refresh"
+install -m 0644 "$SERVICE_NAME.service" "/etc/systemd/system/$SERVICE_NAME.service"
 
-# Copy and install systemd service
-echo "Installing systemd service"
-cp "$SERVICE_NAME.service" "/etc/systemd/system/$SERVICE_NAME.service"
-chmod 644 "/etc/systemd/system/$SERVICE_NAME.service"
+# Independent watchdog: install BEFORE (re)starting the daemon so the
+# parachute is armed while the daemon is swapped.
+install -m 0755 wg-watchdog.sh /usr/local/sbin/wg-watchdog.sh
+install -m 0644 wg-watchdog.cron /etc/cron.d/wg-watchdog
 
-# Reload systemd and enable service
-echo "Reloading systemd daemon"
+"$INSTALL_DIR/wg-refresh" -version
+
 systemctl daemon-reload
-
-echo "Enabling $SERVICE_NAME service"
 systemctl enable "$SERVICE_NAME"
+systemctl restart "$SERVICE_NAME"
+sleep 2
+systemctl --no-pager --full status "$SERVICE_NAME" | head -12
 
-# Test the binary
-echo "Testing binary installation"
-if ! "$INSTALL_DIR/wg-refresh" --help &> /dev/null; then
-    echo "Error: Binary test failed"
-    exit 1
-fi
+cat <<'EOF'
 
-echo ""
-echo "=== Installation Complete ==="
-echo ""
-echo "Service installed successfully!"
-echo ""
-echo "Next steps:"
-echo "1. Test in noop mode first:"
-echo "   systemctl start $SERVICE_NAME"
-echo "   journalctl -fu $SERVICE_NAME"
-echo ""
-echo "2. If working correctly, stop and edit service to disable noop:"
-echo "   systemctl stop $SERVICE_NAME"
-echo "   systemctl edit $SERVICE_NAME"
-echo "   Add: [Service]"
-echo "        ExecStart="
-echo "        ExecStart=/opt/wg-refresh/wg-refresh -noop=false"
-echo ""
-echo "3. Start the production service:"
-echo "   systemctl start $SERVICE_NAME"
-echo ""
-echo "Useful commands:"
-echo "  systemctl status $SERVICE_NAME     # Check service status"
-echo "  journalctl -fu $SERVICE_NAME       # View live logs"
-echo "  systemctl restart $SERVICE_NAME    # Restart service"
-echo "  systemctl stop $SERVICE_NAME       # Stop service"
-
+=== Installed ===
+Verify:   journalctl -fu wg-refresh
+Watchdog: grep wg-watchdog /var/log/syslog
+Rollback: cp /opt/wg-refresh/wg-refresh.prev /opt/wg-refresh/wg-refresh \
+          && cp /opt/wg-refresh/wg-refresh.service.prev /etc/systemd/system/wg-refresh.service \
+          && systemctl daemon-reload && systemctl restart wg-refresh
+EOF

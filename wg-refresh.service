@@ -1,62 +1,52 @@
 [Unit]
-Description=WireGuard DNS Monitor - Restart WireGuard on IP changes
-After=network-online.target
+Description=wg-refresh - keeps WireGuard endpoints resolved and heals the tunnel
+Documentation=https://git.fieldio.com/oceanplexian/wg-refresh
+After=network-online.target wg-quick@wg0.service
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# This is a lifeline daemon on a host reachable only through the tunnel it
+# guards: never rate-limit its restarts. (Must live in [Unit] on systemd 249.)
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
-ExecStart=/opt/wg-refresh/wg-refresh -noop=false
-ExecReload=/bin/kill -HUP $MAINPID
+Type=notify
+ExecStart=/opt/wg-refresh/wg-refresh -noop=false -interface wg0 -interval 30s
+WatchdogSec=120
+Restart=always
+RestartSec=5
 
-# User and security
 User=root
 Group=root
 
-# Security hardening
-# NoNewPrivileges=yes - Disabled: wg-quick needs privilege escalation
-ProtectSystem=strict
+# Hardening — deliberately lighter than the previous deployment. The old
+# ProtectSystem=strict/PrivateDevices sandbox broke wg-quick's resolvconf
+# writes when the daemon shelled out to repair the tunnel, which is the one
+# moment failure is not acceptable. The daemon now only execs `wg` and
+# `systemctl` (interface recovery runs in the wg-quick@ unit's own context),
+# so the remaining attack/breakage surface is small.
+NoNewPrivileges=yes
 ProtectHome=yes
-ReadWritePaths=/var/log /etc/wireguard
 PrivateTmp=yes
-# PrivateDevices=yes - Disabled: WireGuard needs /dev/net/tun
-ProtectHostname=yes
 ProtectClock=yes
-# ProtectKernelTunables=yes - Disabled: WireGuard modifies network tunables
-# ProtectKernelModules=yes - Disabled: WireGuard may need kernel module access
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-RestrictNamespaces=yes
 LockPersonality=yes
-# MemoryDenyWriteExecute=yes - Disabled: wg-quick is a bash script
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
-RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 # Resource limits
-LimitNOFILE=1024
-LimitNPROC=128
-MemoryMax=100M
-TasksMax=64
-
-# Restart policy
-Restart=always
-RestartSec=10
+LimitNOFILE=256
+MemoryMax=64M
+TasksMax=16
 
 # Logging
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=wg-refresh
 
-# Environment
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-WorkingDirectory=/opt/wg-refresh
 
-# Graceful shutdown
-TimeoutStopSec=30
-KillMode=mixed
+TimeoutStopSec=15
 KillSignal=SIGTERM
 
 [Install]

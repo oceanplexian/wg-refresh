@@ -1,0 +1,3 @@
+# wg-watchdog: last-resort WireGuard healer, independent of the wg-refresh
+# daemon. Installed to /etc/cron.d/wg-watchdog by install.sh.
+*/2 * * * * root /usr/local/sbin/wg-watchdog.sh wg0 >/dev/null 2>&1
