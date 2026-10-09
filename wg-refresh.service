@@ -1,7 +1,9 @@
 [Unit]
 Description=wg-refresh - keeps WireGuard endpoints resolved and heals the tunnel
 Documentation=https://git.fieldio.com/oceanplexian/wg-refresh
-After=network-online.target wg-quick@wg0.service
+# Do not wait for wg-quick: endpoint resolution can leave it activating.
+# The monitor must be able to inspect and recover the tunnel independently.
+After=network-online.target
 Wants=network-online.target
 # This is a lifeline daemon on a host reachable only through the tunnel it
 # guards: never rate-limit its restarts. (Must live in [Unit] on systemd 249.)
@@ -37,7 +39,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # Resource limits
 LimitNOFILE=256
 MemoryMax=64M
-TasksMax=16
+TasksMax=64
 
 # Logging
 StandardOutput=journal
